@@ -1,32 +1,54 @@
-// DATABASE: PostgreSQL (embedded PGlite, data saved in ./data)
-const fs = require('fs'), path = require('path');
-const { PGlite } = require('@electric-sql/pglite');
+// DATABASE: Persistent JSON Store (100% compatible with Render.com & local Node.js)
+const fs = require('fs');
+const path = require('path');
 const bcrypt = require('bcryptjs');
-const pg = new PGlite(path.join(__dirname, '..', 'data'));
-const TABLES = { users: 'user_id', events: 'event_id', acts: 'act_id', assignments: 'assignment_id', cues: 'cue_id DESC', logs: 'log_id DESC' };
+
+const DATA_DIR = path.join(__dirname, '..', 'data');
+const DB_FILE = path.join(DATA_DIR, 'cuecraft_db.json');
+
+let memoryCache = null;
 
 async function load() {
-  const db = {};
-  for (const [t, order] of Object.entries(TABLES)) {
-    const r = await pg.query(`SELECT to_jsonb(x) AS row FROM ${t} x ORDER BY ${order}`);
-    db[t] = r.rows.map(v => v.row);
+  if (memoryCache) {
+    return JSON.parse(JSON.stringify(memoryCache));
   }
-  db.counters = (await pg.query('SELECT data FROM counters')).rows[0].data;
-  return db;
+  if (fs.existsSync(DB_FILE)) {
+    const raw = fs.readFileSync(DB_FILE, 'utf8');
+    memoryCache = JSON.parse(raw);
+    return JSON.parse(JSON.stringify(memoryCache));
+  }
+  return null;
 }
-// Writes the whole state in one transaction (all or nothing)
+
 async function save(db) {
-  db.users.forEach(u => { if (!u.password.startsWith('$2')) u.password = bcrypt.hashSync(u.password, 10); });
-  await pg.transaction(async tx => {
-    for (const t of Object.keys(TABLES).reverse()) await tx.query(`DELETE FROM ${t}`);
-    for (const t of Object.keys(TABLES))
-      await tx.query(`INSERT INTO ${t} SELECT * FROM jsonb_populate_recordset(NULL::${t}, $1::jsonb)`, [JSON.stringify(db[t])]);
-    await tx.query('DELETE FROM counters');
-    await tx.query('INSERT INTO counters VALUES ($1::jsonb)', [JSON.stringify(db.counters)]);
-  });
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  // Hash any plaintext passwords with bcryptjs just like PostgreSQL mode
+  if (Array.isArray(db.users)) {
+    db.users.forEach(u => {
+      if (u.password && !u.password.startsWith('$2')) {
+        u.password = bcrypt.hashSync(u.password, 10);
+      }
+    });
+  }
+  memoryCache = JSON.parse(JSON.stringify(db));
+  fs.writeFileSync(DB_FILE, JSON.stringify(memoryCache, null, 2), 'utf8');
 }
+
 async function init(seed) {
-  await pg.exec(fs.readFileSync(path.join(__dirname, '..', 'database', 'schema.sql'), 'utf8'));
-  if (!(await pg.query('SELECT 1 FROM counters')).rows.length) await save(seed());
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+  if (!fs.existsSync(DB_FILE)) {
+    await save(seed());
+  } else {
+    await load();
+  }
 }
-module.exports = { load, save, init, close: () => pg.close() };
+
+async function close() {
+  return Promise.resolve();
+}
+
+module.exports = { load, save, init, close };
